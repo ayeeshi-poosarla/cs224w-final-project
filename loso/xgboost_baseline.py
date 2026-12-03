@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
-"""XGBoost baseline with leave-one-subject-out (LOSO) evaluation on mcPHASES.
+"""XGBoost baselines with leave-one-subject-out (LOSO) evaluation on mcPHASES.
 
-Predicts same-day urinary LH and E3G (estrogen) from a 7-day window of Fitbit,
-CGM, and diary features. Trains in log(1+y) space and reports participant-
-averaged MAE / RMSE in original units.
+Reads the shared preprocessing outputs (processing/preprocess_cs224w.py, default --days 7), as linear_loso.py does:
+    processing/output/cs224w_2022_only/graph_inputs.npz
+    processing/output/cs224w_2022_only/examples_index.csv
+Each example is the 7-day window ending on a hormone day (8 modality nodes per day), flattened to one tabular row.
+Missing features are passed to XGBoost as NaN (it learns a default split direction), so nothing is imputed.
+
+Tasks, all about the window's last day:
+    lh         regression of log(1 + LH); MAE / RMSE reported in mIU/mL
+    e3g        regression of log(1 + E3G); MAE / RMSE reported in ng/mL
+    lh_surge   binary: LH >= 15 mIU/mL (Leiva et al. 2026, ultrasound-confirmed ovulation; --lh-surge to change)
+    e3g_level  3 classes, E3G low / medium / high: tertiles of the training participants' E3G, recomputed per fold
+
+For each held-out participant, 8 other participants are held out for early stopping and the rest are used for
+fitting (and for the E3G tertile cutoffs). Reports participant-averaged metrics and metrics pooled over all
+held-out predictions (per-participant AUROC etc. are undefined for people with no surge day).
+Requires numpy, pandas, scikit-learn, xgboost.
 """
-
 from __future__ import annotations
 
 import argparse
@@ -14,488 +26,254 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from xgboost import XGBRegressor
+from sklearn.metrics import (accuracy_score, average_precision_score, balanced_accuracy_score, f1_score,
+                             roc_auc_score)
+from xgboost import XGBClassifier, XGBRegressor
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
-KEYS = ["id", "day_in_study"]
-TARGETS = {"lh": "lh", "e3g": "estrogen"}
-DIARY_COLS = [
-    "flow_volume",
-    "appetite",
-    "exerciselevel",
-    "headaches",
-    "cramps",
-    "sorebreasts",
-    "fatigue",
-    "sleepissue",
-    "moodswing",
-    "stress",
-    "foodcravings",
-    "indigestion",
-    "bloating",
-]
-ORDINAL_MAP = {
-    "not at all": 0,
-    "none": 0,
-    "very low": 1,
-    "low": 2,
-    "mild": 2,
-    "moderate": 3,
-    "medium": 3,
-    "high": 4,
-    "very high": 5,
-    "severe": 5,
-    "spotting": 1,
-    "light": 2,
-    "heavy": 4,
-    "very heavy": 5,
+LH_SURGE = 15.0                                    # mIU/mL
+E3G_LEVELS = ("low", "medium", "high")
+# task: (kind, column of y in graph_inputs.npz, unit)
+TASKS = {
+    "lh": ("regression", 0, "mIU/mL"),
+    "e3g": ("regression", 1, "ng/mL"),
+    "lh_surge": ("binary", 0, ""),
+    "e3g_level": ("multiclass", 1, ""),
 }
-SENSOR_COLS_DEFAULT = [
-    "resting_hr",
-    "nightly_temperature",
-    "nightly_temp_std",
-    "rmssd",
-    "breathing_rate",
-    "sleep_score",
-    "sedentary",
-    "lightly",
-    "moderately",
-    "very",
-    "glucose_mean",
-    "glucose_std",
-    "glucose_min",
-    "glucose_max",
-]
-XGB_PARAMS = dict(
-    n_estimators=300,
-    max_depth=4,
-    learning_rate=0.05,
-    subsample=0.8,
-    colsample_bytree=0.8,
-    objective="reg:squarederror",
-    tree_method="hist",
-    verbosity=0,
-)
+XGB_PARAMS = dict(n_estimators=300, max_depth=4, learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
+                  tree_method="hist", verbosity=0)
+EARLY_STOPPING = 30
+MIN_VAL = 5                                        # fewer observed validation labels: no early stopping
 
 
 def parse_args() -> argparse.Namespace:
     here = Path(__file__).resolve().parent
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--data-dir", type=Path, default=here.parent / "data")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--input-dir", type=Path, default=here.parent / "processing" / "output" / "cs224w_2022_only")
     p.add_argument("--output-dir", type=Path, default=here / "outputs")
-    p.add_argument("--window", type=int, default=7)
+    p.add_argument("--tasks", nargs="+", choices=list(TASKS), default=list(TASKS))
+    p.add_argument("--lh-surge", type=float, default=LH_SURGE, help="LH surge cutoff in mIU/mL (day is a surge if >=)")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--n-val-subjects", type=int, default=8)
+    p.add_argument("--n-val-subjects", type=int, default=8, help="participants held out for early stopping")
+    p.add_argument("--min-train", type=int, default=10, help="min observed training labels per task")
     return p.parse_args()
 
 
-def _read_csv(path: Path) -> pd.DataFrame | None:
-    if not path.exists():
-        print(f"[warn] missing {path.name}; skipping")
-        return None
-    return pd.read_csv(path)
+# ---------------------------------------------------------------- inputs and labels (same in temporal/)
+
+def load_inputs(folder: Path) -> tuple[np.ndarray, np.ndarray, pd.DataFrame, list[str]]:
+    """Flatten each [days, 8 modalities, 13 slots] window into one row; missing features become NaN.
+
+    Preprocessing pads each modality to 13 slots (feature_names == "" for padding); those are dropped. The npz
+    holds only wearable / CGM / diary inputs, so no hormone value or phase label leaks into X.
+    """
+    with np.load(folder / "graph_inputs.npz", allow_pickle=False) as data:
+        values = data["node_features"].astype(np.float32)  # [n, days, 8, 13]
+        present = data["feature_present"].astype(bool)     # same shape
+        y = data["y"].astype(np.float64)                   # [n, 2] = log1p(LH), log1p(E3G); NaN = not measured
+        names = data["feature_names"].astype(str)          # [8, 13]
+    index = pd.read_csv(folder / "examples_index.csv", dtype={"id": str})
+    n, days = values.shape[:2]
+    if len(index) != n or y.shape != (n, 2) or present.shape != values.shape:
+        raise ValueError("graph_inputs.npz and examples_index.csv do not describe the same examples")
+    real = names != ""
+    X = np.where(present, values, np.nan)[:, :, real].reshape(n, -1)
+    offsets = range(-(days - 1), 1)                    # d-6 ... d0 (d0 = target day)
+    return X, y, index, [f"d{t}_{f}" for t in offsets for f in names[real]]
 
 
-def _to_numeric(series: pd.Series) -> pd.Series:
-    return pd.to_numeric(series, errors="coerce")
+def make_labels(task: str, y: np.ndarray, train: np.ndarray, lh_surge: float) -> tuple[np.ndarray, list[float]]:
+    """Labels for one task (NaN where the hormone was not measured) and the cutoffs used, in original units.
+    E3G tertile cutoffs come from the rows in `train` only, so no test information is used."""
+    kind, col, _ = TASKS[task]
+    z = y[:, col]
+    obs = np.isfinite(z)
+    if kind == "regression":
+        return z, []
+    if task == "lh_surge":
+        cuts = [np.log1p(lh_surge)]
+    else:
+        cuts = list(np.quantile(z[train & obs], [1 / 3, 2 / 3]))
+    labels = np.digitize(np.nan_to_num(z), cuts).astype(float)   # 0 below the first cut, 1 ... at or above
+    labels[~obs] = np.nan
+    return labels, [float(np.expm1(c)) for c in cuts]
 
 
-def encode_ordinal(series: pd.Series) -> pd.Series:
-    def map_one(v):
-        if pd.isna(v):
-            return np.nan
-        key = str(v).strip().lower()
-        if key in ORDINAL_MAP:
-            return float(ORDINAL_MAP[key])
-        try:
-            return float(key)
-        except ValueError:
-            return np.nan
+# ---------------------------------------------------------------- models
 
-    return series.map(map_one)
+def baseline_predict(kind: str, y_tr: np.ndarray, n: int, n_classes: int) -> np.ndarray:
+    """Training median (regression, log space) or training class frequencies (classification)."""
+    if kind == "regression":
+        return np.full(n, np.median(y_tr))
+    freq = np.bincount(y_tr.astype(int), minlength=n_classes) / len(y_tr)
+    return np.tile(freq, (n, 1))
 
 
-def daily_mean(df: pd.DataFrame, cols: list[str], rename: dict[str, str] | None = None) -> pd.DataFrame:
-    out = df.groupby(KEYS, as_index=False)[cols].mean()
-    if rename:
-        out = out.rename(columns=rename)
+def xgb_predict(kind: str, X_tr, y_tr, X_va, y_va, X_te, n_classes: int, seed: int):
+    """Fit XGBoost and predict X_te: log-space values (regression) or class probabilities [n, n_classes].
+    Returns (predictions, fitted model or None)."""
+    params = dict(XGB_PARAMS, random_state=seed)
+    if kind == "regression":
+        use_val = len(y_va) >= MIN_VAL
+        model = XGBRegressor(objective="reg:squarederror", early_stopping_rounds=EARLY_STOPPING if use_val else None,
+                             **params)
+        model.fit(X_tr, y_tr, eval_set=[(X_va, y_va)] if use_val else None, verbose=False)
+        return model.predict(X_te), model
+
+    classes = np.unique(y_tr).astype(int)
+    probs = np.zeros((len(X_te), n_classes))
+    if len(classes) < 2:                               # one class in training: predict it
+        probs[:, classes[0]] = 1.0
+        return probs, None
+    remap = {c: i for i, c in enumerate(classes)}      # XGBoost needs labels 0..k-1
+    yt = np.array([remap[int(c)] for c in y_tr])
+    keep = np.isin(y_va.astype(int), classes)
+    yv = np.array([remap[int(c)] for c in y_va[keep]])
+    use_val = len(yv) >= MIN_VAL
+    if len(classes) == 2:
+        pos = yt.sum()
+        params.update(objective="binary:logistic", scale_pos_weight=(len(yt) - pos) / pos)
+    else:
+        params.update(objective="multi:softprob")
+    model = XGBClassifier(early_stopping_rounds=EARLY_STOPPING if use_val else None, **params)
+    model.fit(X_tr, yt, eval_set=[(X_va[keep], yv)] if use_val else None, verbose=False)
+    probs[:, classes] = model.predict_proba(X_te)
+    return probs, model
+
+
+def prediction_rows(task: str, model_name: str, meta: pd.DataFrame, y_true: np.ndarray, pred: np.ndarray) -> pd.DataFrame:
+    """One row per test example: y_true / y_pred in original units (regression) or class index, plus probabilities."""
+    kind = TASKS[task][0]
+    out = meta.assign(task=task, model=model_name)
+    if kind == "regression":
+        out["y_true"] = np.expm1(y_true)
+        out["y_pred"] = np.maximum(np.expm1(pred), 0.0)
+    elif kind == "binary":
+        out["y_true"] = y_true.astype(int)
+        out["p_surge"] = pred[:, 1]
+        out["y_pred"] = (pred[:, 1] >= 0.5).astype(int)
+    else:
+        out["y_true"] = y_true.astype(int)
+        out["y_pred"] = pred.argmax(axis=1)
+        for k, name in enumerate(E3G_LEVELS):
+            out[f"p_{name}"] = pred[:, k]
     return out
 
 
-def load_daily_table(data_dir: Path) -> tuple[pd.DataFrame, list[str], list[str]]:
-    hs = _read_csv(data_dir / "hormones_and_selfreport.csv")
-    if hs is None:
-        raise FileNotFoundError(f"Required file missing: {data_dir / 'hormones_and_selfreport.csv'}")
+# ---------------------------------------------------------------- metrics (same in temporal/)
 
-    hs = hs.copy()
-    hs["id"] = hs["id"].astype(str)
-    hs["day_in_study"] = _to_numeric(hs["day_in_study"]).astype(int)
-    hs["study_interval"] = _to_numeric(hs["study_interval"]).astype(int)
-    hs["lh"] = _to_numeric(hs["lh"])
-    hs["estrogen"] = _to_numeric(hs["estrogen"])
-
-    diary_present = [c for c in DIARY_COLS if c in hs.columns]
-    for c in diary_present:
-        hs[c] = encode_ordinal(hs[c])
-
-    daily = hs[KEYS + ["study_interval", "lh", "estrogen"] + diary_present].copy()
-
-    # Resting heart rate
-    rhr = _read_csv(data_dir / "resting_heart_rate.csv")
-    if rhr is not None:
-        rhr = rhr.copy()
-        rhr["id"] = rhr["id"].astype(str)
-        rhr["day_in_study"] = _to_numeric(rhr["day_in_study"]).astype(int)
-        rhr["value"] = _to_numeric(rhr["value"])
-        rhr = rhr[rhr["value"] > 0]
-        rhr = daily_mean(rhr, ["value"], {"value": "resting_hr"})
-        daily = daily.merge(rhr, on=KEYS, how="left")
-
-    # Nightly computed temperature (assign to wake / sleep-end day)
-    temp = _read_csv(data_dir / "computed_temperature.csv")
-    if temp is not None:
-        temp = temp.copy()
-        temp["id"] = temp["id"].astype(str)
-        temp["day_in_study"] = _to_numeric(temp["sleep_end_day_in_study"]).astype(int)
-        temp["nightly_temperature"] = _to_numeric(temp["nightly_temperature"])
-        std_col = "baseline_relative_nightly_standard_deviation"
-        keep = ["nightly_temperature"]
-        if std_col in temp.columns:
-            temp["nightly_temp_std"] = _to_numeric(temp[std_col])
-            keep.append("nightly_temp_std")
-        temp = daily_mean(temp, keep)
-        daily = daily.merge(temp, on=KEYS, how="left")
-
-    # HRV RMSSD
-    hrv = _read_csv(data_dir / "heart_rate_variability_details.csv")
-    if hrv is not None:
-        hrv = hrv.copy()
-        hrv["id"] = hrv["id"].astype(str)
-        hrv["day_in_study"] = _to_numeric(hrv["day_in_study"]).astype(int)
-        hrv["rmssd"] = _to_numeric(hrv["rmssd"])
-        hrv = daily_mean(hrv, ["rmssd"])
-        daily = daily.merge(hrv, on=KEYS, how="left")
-
-    # Respiratory rate
-    resp = _read_csv(data_dir / "respiratory_rate_summary.csv")
-    if resp is not None:
-        resp = resp.copy()
-        resp["id"] = resp["id"].astype(str)
-        resp["day_in_study"] = _to_numeric(resp["day_in_study"]).astype(int)
-        resp["breathing_rate"] = _to_numeric(resp["full_sleep_breathing_rate"])
-        resp = daily_mean(resp, ["breathing_rate"])
-        daily = daily.merge(resp, on=KEYS, how="left")
-
-    # Sleep score
-    sleep = _read_csv(data_dir / "sleep_score.csv")
-    if sleep is not None:
-        sleep = sleep.copy()
-        sleep["id"] = sleep["id"].astype(str)
-        sleep["day_in_study"] = _to_numeric(sleep["day_in_study"]).astype(int)
-        sleep["sleep_score"] = _to_numeric(sleep["overall_score"])
-        sleep = daily_mean(sleep, ["sleep_score"])
-        daily = daily.merge(sleep, on=KEYS, how="left")
-
-    # Active minutes
-    act = _read_csv(data_dir / "active_minutes.csv")
-    if act is not None:
-        act = act.copy()
-        act["id"] = act["id"].astype(str)
-        act["day_in_study"] = _to_numeric(act["day_in_study"]).astype(int)
-        for c in ["sedentary", "lightly", "moderately", "very"]:
-            act[c] = _to_numeric(act[c])
-        act = daily_mean(act, ["sedentary", "lightly", "moderately", "very"])
-        daily = daily.merge(act, on=KEYS, how="left")
-
-    # Glucose daily stats
-    glu = _read_csv(data_dir / "glucose.csv")
-    if glu is not None:
-        glu = glu.copy()
-        glu["id"] = glu["id"].astype(str)
-        glu["day_in_study"] = _to_numeric(glu["day_in_study"]).astype(int)
-        glu["glucose_value"] = _to_numeric(glu["glucose_value"])
-        g = (
-            glu.groupby(KEYS)["glucose_value"]
-            .agg(glucose_mean="mean", glucose_std="std", glucose_min="min", glucose_max="max")
-            .reset_index()
-        )
-        daily = daily.merge(g, on=KEYS, how="left")
-
-    sensor_cols = [c for c in SENSOR_COLS_DEFAULT if c in daily.columns]
-    diary_cols = [c for c in diary_present if c in daily.columns]
-    daily = daily.sort_values(["id", "study_interval", "day_in_study"]).reset_index(drop=True)
-    return daily, sensor_cols, diary_cols
+def score(task: str, g: pd.DataFrame) -> dict:
+    """Metrics for one task from prediction rows; classification metrics need >= 2 true classes."""
+    kind = TASKS[task][0]
+    yt, yp = g["y_true"].to_numpy(), g["y_pred"].to_numpy()
+    if kind == "regression":
+        err = yp - yt
+        return {"mae": float(np.mean(np.abs(err))), "rmse": float(np.sqrt(np.mean(err ** 2)))}
+    if len(np.unique(yt)) < 2:
+        return {}
+    if kind == "binary":
+        return {"auroc": roc_auc_score(yt, g["p_surge"]), "auprc": average_precision_score(yt, g["p_surge"]),
+                "balanced_accuracy": balanced_accuracy_score(yt, yp), "f1": f1_score(yt, yp, zero_division=0)}
+    return {"accuracy": accuracy_score(yt, yp), "balanced_accuracy": balanced_accuracy_score(yt, yp),
+            "macro_f1": f1_score(yt, yp, average="macro", labels=list(range(len(E3G_LEVELS))), zero_division=0)}
 
 
-def causal_normalize_and_fill(
-    daily: pd.DataFrame,
-    sensor_cols: list[str],
-    max_ffill: int = 2,
-) -> pd.DataFrame:
-    """Z-score sensors using only prior days within (id, study_interval); ffill <= max_ffill."""
-    out = daily.copy()
-    pieces = []
-    for _, g in out.groupby(["id", "study_interval"], sort=False):
-        g = g.sort_values("day_in_study").copy()
-        for col in sensor_cols:
-            x = g[col].astype(float)
-            # Expanding mean/std excluding current day (shift by 1)
-            prior_mean = x.shift(1).expanding(min_periods=1).mean()
-            prior_std = x.shift(1).expanding(min_periods=2).std()
-            z = (x - prior_mean) / prior_std.replace(0, np.nan)
-            # First day(s) with no prior stats stay NaN / use raw centered at 0
-            z = z.where(prior_std.notna() & (prior_std > 0), np.nan)
-            # Forward-fill normalized values up to max_ffill days
-            filled = z.copy()
-            # Track gaps: only fill through runs of length <= max_ffill
-            is_na = filled.isna()
-            # group consecutive NaNs
-            groups = is_na.ne(is_na.shift(fill_value=False)).cumsum()
-            for _, idx in filled.groupby(groups).groups.items():
-                idx = list(idx)
-                if not is_na.loc[idx[0]]:
-                    continue
-                if len(idx) <= max_ffill:
-                    filled.loc[idx] = filled.ffill().loc[idx]
-                # longer gaps remain NaN beyond first max_ffill? keep all NaN for long gaps
-            g[col] = filled
-        pieces.append(g)
-    return pd.concat(pieces, ignore_index=True)
+def evaluate(preds: pd.DataFrame, unit: str = "id") -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Per-participant metrics (long format) and a summary: mean over participants and pooled over all rows."""
+    per = []
+    for (task, model, who), g in preds.groupby(["task", "model", unit], sort=False):
+        per += [{"task": task, "model": model, unit: who, "n": len(g), "metric": m, "value": v}
+                for m, v in score(task, g).items()]
+    per = pd.DataFrame(per)
+    summary = []
+    for (task, model), g in preds.groupby(["task", "model"], sort=False):
+        pooled = score(task, g)
+        sub = per[(per.task == task) & (per.model == model)]
+        for m, v in pooled.items():
+            vals = sub.loc[sub.metric == m, "value"]
+            summary.append({"task": task, "model": model, "metric": m, "participant_mean": vals.mean(),
+                            "n_participants": len(vals), "pooled": v, "n_examples": len(g)})
+    return per, pd.DataFrame(summary)
 
 
-def build_windows(
-    daily: pd.DataFrame,
-    feature_cols: list[str],
-    window: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]:
-    """Return X, y_lh, y_e3g, ids, rounds, feature_names for contiguous windows."""
-    X_list, y_lh, y_e3g, ids, rounds = [], [], [], [], []
-    feat_names: list[str] | None = None
+def print_summary(summary: pd.DataFrame, title: str) -> None:
+    print(f"\n=== {title} (participant mean | pooled over all test windows) ===")
+    for task, g in summary.groupby("task", sort=False):
+        unit = TASKS[task][2]
+        for model, h in g.groupby("model", sort=False):
+            cells = "  ".join(f"{r.metric}={r.participant_mean:.3f}|{r.pooled:.3f}" for r in h.itertuples())
+            print(f"{task:10s} {model:9s} {cells}  {unit}  (participants={h.n_participants.max()})")
 
-    for (pid, round_), g in daily.groupby(["id", "study_interval"], sort=False):
-        g = g.sort_values("day_in_study").reset_index(drop=True)
-        days = g["day_in_study"].to_numpy()
-        feats = g[feature_cols].to_numpy(dtype=float)
-        lh = g["lh"].to_numpy(dtype=float)
-        e3g = g["estrogen"].to_numpy(dtype=float)
 
-        for i in range(len(g) - window + 1):
-            day_slice = days[i : i + window]
-            # Contiguous calendar days within the interval
-            if day_slice[-1] - day_slice[0] != window - 1:
+# ---------------------------------------------------------------- LOSO
+
+def run_loso(X, y, index, feature_names, args):
+    ids = index["id"].to_numpy(dtype=str)
+    meta = index[["id", "study_interval", "day_in_study"]]
+    subjects = np.array(sorted(np.unique(ids), key=lambda s: (0, int(s)) if s.isdigit() else (1, s)))
+    rng = np.random.default_rng(args.seed)
+    preds, cutoffs = [], []
+    importance = {t: np.zeros(len(feature_names)) for t in args.tasks}
+    n_models = dict.fromkeys(args.tasks, 0)
+
+    for pid in subjects:
+        pool = subjects[subjects != pid]
+        n_val = min(args.n_val_subjects, max(1, len(pool) // 5))
+        val_ids = rng.choice(pool, size=n_val, replace=False)
+        fit_rows, val_rows, test_rows = ~np.isin(ids, val_ids) & (ids != pid), np.isin(ids, val_ids), ids == pid
+        line = []
+        for task in args.tasks:
+            kind = TASKS[task][0]
+            n_classes = {"binary": 2, "multiclass": len(E3G_LEVELS)}.get(kind, 0)
+            labels, cuts = make_labels(task, y, fit_rows, args.lh_surge)
+            obs = np.isfinite(labels)
+            tr, va, te = fit_rows & obs, val_rows & obs, test_rows & obs
+            if tr.sum() < args.min_train or te.sum() == 0:
                 continue
-            if not np.all(np.diff(day_slice) == 1):
-                continue
-
-            end_lh, end_e3g = lh[i + window - 1], e3g[i + window - 1]
-            if np.isnan(end_lh) and np.isnan(end_e3g):
-                continue
-
-            block = feats[i : i + window]  # (W, F)
-            # Require some Fitbit coverage if resting_hr or sleep_score present
-            fitbit_idx = [feature_cols.index(c) for c in ("resting_hr", "sleep_score", "nightly_temperature") if c in feature_cols]
-            if fitbit_idx:
-                if np.all(np.isnan(block[:, fitbit_idx])):
-                    continue
-
-            masks = (~np.isnan(block)).astype(float)
-            flat = np.concatenate([block.reshape(-1), masks.reshape(-1)])
-            if feat_names is None:
-                names = []
-                for t in range(window):
-                    for c in feature_cols:
-                        names.append(f"d{t}_{c}")
-                for t in range(window):
-                    for c in feature_cols:
-                        names.append(f"d{t}_{c}_mask")
-                feat_names = names
-
-            X_list.append(flat)
-            y_lh.append(end_lh)
-            y_e3g.append(end_e3g)
-            ids.append(str(pid))
-            rounds.append(int(round_))
-
-    if not X_list:
-        raise RuntimeError("No valid windows constructed; check data and window size.")
-
-    return (
-        np.vstack(X_list),
-        np.asarray(y_lh, dtype=float),
-        np.asarray(y_e3g, dtype=float),
-        np.asarray(ids),
-        np.asarray(rounds),
-        feat_names or [],
-    )
-
-
-def fit_predict_hormone(
-    X_train: np.ndarray,
-    y_train: np.ndarray,
-    X_val: np.ndarray,
-    y_val: np.ndarray,
-    X_test: np.ndarray,
-    seed: int,
-) -> tuple[np.ndarray, XGBRegressor | None]:
-    """Train on log(1+y); return original-unit predictions on X_test."""
-    obs_tr = ~np.isnan(y_train)
-    if obs_tr.sum() < 10:
-        return np.full(len(X_test), np.nan), None
-
-    z_tr = np.log1p(y_train[obs_tr])
-    params = dict(XGB_PARAMS)
-    fit_kwargs: dict = {"verbose": False}
-
-    obs_va = ~np.isnan(y_val) if len(y_val) else None
-    if obs_va is not None and obs_va.sum() >= 5:
-        params["early_stopping_rounds"] = 30
-        fit_kwargs["eval_set"] = [(X_val[obs_va], np.log1p(y_val[obs_va]))]
-
-    model = XGBRegressor(**params, random_state=seed)
-    model.fit(X_train[obs_tr], z_tr, **fit_kwargs)
-    z_hat = model.predict(X_test)
-    return np.expm1(z_hat), model
-
-
-def round_median_predict(
-    y_train: np.ndarray,
-    rounds_train: np.ndarray,
-    rounds_test: np.ndarray,
-) -> np.ndarray:
-    preds = np.full(len(rounds_test), np.nan)
-    for r in np.unique(rounds_test):
-        tr = (rounds_train == r) & (~np.isnan(y_train))
-        te = rounds_test == r
-        if tr.sum() == 0:
-            tr = ~np.isnan(y_train)
-        if tr.sum() == 0:
-            continue
-        preds[te] = np.median(y_train[tr])
-    return preds
-
-
-def run_loso(
-    X: np.ndarray,
-    y_lh: np.ndarray,
-    y_e3g: np.ndarray,
-    ids: np.ndarray,
-    rounds: np.ndarray,
-    feat_names: list[str],
-    seed: int,
-    n_val_subjects: int,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    rng = np.random.default_rng(seed)
-    subjects = np.array(sorted(np.unique(ids), key=lambda s: int(s) if str(s).isdigit() else s))
-    rows = []
-    importance_accum = {h: np.zeros(len(feat_names), dtype=float) for h in TARGETS}
-    importance_counts = {h: 0 for h in TARGETS}
-
-    targets = {"lh": y_lh, "e3g": y_e3g}
-
-    for test_id in subjects:
-        test_mask = ids == test_id
-        train_pool = subjects[subjects != test_id]
-        # Participant-intact validation split
-        n_val = min(n_val_subjects, max(1, len(train_pool) // 5))
-        val_ids = set(rng.choice(train_pool, size=n_val, replace=False).tolist())
-        train_ids = set(train_pool) - val_ids
-
-        tr = np.isin(ids, list(train_ids))
-        va = np.isin(ids, list(val_ids))
-        te = test_mask
-
-        row = {"test_id": test_id, "n_test": int(te.sum()), "n_train": int(tr.sum()), "n_val": int(va.sum())}
-
-        for hname, y in targets.items():
-            med_pred = round_median_predict(y[tr], rounds[tr], rounds[te])
-            xgb_pred, model = fit_predict_hormone(X[tr], y[tr], X[va], y[va], X[te], seed)
-
-            for tag, pred in (("median", med_pred), ("xgb", xgb_pred)):
-                obs = ~np.isnan(y[te])
-                if obs.sum():
-                    err = pred[obs] - y[te][obs]
-                    mae = float(np.mean(np.abs(err)))
-                    rmse = float(np.sqrt(np.mean(err ** 2)))
-                else:
-                    mae = rmse = float("nan")
-                row[f"{tag}_{hname}_mae"] = mae
-                row[f"{tag}_{hname}_rmse"] = rmse
-
+            if task == "e3g_level":
+                cutoffs.append({"id": pid, "e3g_low_below": cuts[0], "e3g_high_from": cuts[1]})
+            base = baseline_predict(kind, labels[tr], int(te.sum()), n_classes)
+            pred, model = xgb_predict(kind, X[tr], labels[tr], X[va], labels[va], X[te], n_classes, args.seed)
+            for name, p in (("baseline", base), ("xgb", pred)):
+                preds.append(prediction_rows(task, name, meta[te], labels[te], p))
             if model is not None:
-                importance_accum[hname] += model.feature_importances_
-                importance_counts[hname] += 1
+                importance[task] += model.feature_importances_
+                n_models[task] += 1
+            s = score(task, preds[-1])
+            if s:
+                k = next(iter(s))
+                line.append(f"{task} {k}={s[k]:.3f}")
+        print(f"LOSO held-out {pid:>3}: " + "  ".join(line))
 
-        rows.append(row)
-        print(
-            f"LOSO held-out {test_id:>3}: "
-            f"xgb LH MAE={row['xgb_lh_mae']:.3f}  "
-            f"xgb E3G MAE={row['xgb_e3g_mae']:.3f}"
-        )
-
-    metrics = pd.DataFrame(rows)
-    imp_rows = []
-    for hname, acc in importance_accum.items():
-        if importance_counts[hname] == 0:
-            continue
-        mean_imp = acc / importance_counts[hname]
-        for fname, val in zip(feat_names, mean_imp):
-            imp_rows.append({"hormone": hname, "feature": fname, "importance": float(val)})
-    importance = pd.DataFrame(imp_rows)
-    return metrics, importance
-
-
-def summarize(metrics: pd.DataFrame) -> None:
-    print("\n=== Participant-averaged summary (LOSO) ===")
-    for model in ("median", "xgb"):
-        for h, unit in (("lh", "mIU/mL"), ("e3g", "ng/mL")):
-            mae_col = f"{model}_{h}_mae"
-            rmse_col = f"{model}_{h}_rmse"
-            print(
-                f"{model:7s} {h.upper():3s}  "
-                f"MAE={metrics[mae_col].mean():.3f} {unit}  "
-                f"RMSE={metrics[rmse_col].mean():.3f} {unit}"
-            )
+    imp = pd.DataFrame([{"task": t, "feature": f, "importance": v / n_models[t]}
+                        for t in args.tasks if n_models[t] for f, v in zip(feature_names, importance[t])])
+    return pd.concat(preds, ignore_index=True), imp, pd.DataFrame(cutoffs)
 
 
 def main() -> None:
     args = parse_args()
+    X, y, index, feature_names = load_inputs(args.input_dir)
+    print(f"Examples={len(X)} ({len({f.split('_', 1)[0] for f in feature_names})}-day windows)  "
+          f"features={X.shape[1]}  participants={index.id.nunique()}  "
+          f"LH obs={np.isfinite(y[:, 0]).sum()}  E3G obs={np.isfinite(y[:, 1]).sum()}  "
+          f"LH surge (>= {args.lh_surge:g}) share={np.mean(np.expm1(y[np.isfinite(y[:, 0]), 0]) >= args.lh_surge):.1%}")
+    preds, importance, cutoffs = run_loso(X, y, index, feature_names, args)
+    per, summary = evaluate(preds)
+    print_summary(summary, "LOSO")
+    if not cutoffs.empty:
+        print(f"\nE3G tertile cutoffs across folds (ng/mL): low < {cutoffs.e3g_low_below.mean():.1f}, "
+              f"high >= {cutoffs.e3g_high_from.mean():.1f}")
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"Loading daily features from {args.data_dir} ...")
-    daily, sensor_cols, diary_cols = load_daily_table(args.data_dir)
-    print(f"Daily rows={len(daily)}  sensors={sensor_cols}  diary={diary_cols}")
-
-    daily = causal_normalize_and_fill(daily, sensor_cols)
-    feature_cols = sensor_cols + diary_cols
-
-    print(f"Building {args.window}-day windows ...")
-    X, y_lh, y_e3g, ids, rounds, feat_names = build_windows(daily, feature_cols, args.window)
-    print(
-        f"Windows={len(X)}  features={X.shape[1]}  "
-        f"LH obs={np.sum(~np.isnan(y_lh))}  E3G obs={np.sum(~np.isnan(y_e3g))}"
-    )
-
-    metrics, importance = run_loso(
-        X, y_lh, y_e3g, ids, rounds, feat_names, args.seed, args.n_val_subjects
-    )
-    summarize(metrics)
-
-    metrics_path = args.output_dir / "metrics.csv"
-    imp_path = args.output_dir / "feature_importance.csv"
-    metrics.to_csv(metrics_path, index=False)
-    importance.to_csv(imp_path, index=False)
-    print(f"\nWrote {metrics_path}")
-    print(f"Wrote {imp_path}")
-
-    if not importance.empty:
-        print("\nTop features (LH):")
-        top = (
-            importance[importance["hormone"] == "lh"]
-            .sort_values("importance", ascending=False)
-            .head(10)
-        )
-        print(top.to_string(index=False))
+    files = {"xgb_predictions.csv": preds, "xgb_metrics.csv": per, "xgb_summary.csv": summary,
+             "xgb_feature_importance.csv": importance, "xgb_e3g_cutoffs.csv": cutoffs}
+    for name, df in files.items():
+        df.to_csv(args.output_dir / name, index=False)
+    print(f"\nWrote {', '.join(files)} to {args.output_dir}")
+    for task, g in importance.groupby("task", sort=False):
+        top = g.nlargest(5, "importance")
+        print(f"Top features ({task}): " + ", ".join(f"{r.feature} {r.importance:.3f}" for r in top.itertuples()))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 data/
+**/output/
 **/outputs/
 .DS_Store
 __pycache__/
