@@ -8,14 +8,14 @@ Each example is the 7-day window ending on a hormone day (8 modality nodes per d
 Missing features are passed to XGBoost as NaN (it learns a default split direction), so nothing is imputed.
 
 Tasks, all about the window's last day:
-    lh         regression of log(1 + LH); MAE / RMSE reported in mIU/mL
-    e3g        regression of log(1 + E3G); MAE / RMSE reported in ng/mL
-    lh_surge   binary: LH >= 15 mIU/mL (Leiva et al. 2026, ultrasound-confirmed ovulation; --lh-surge to change)
-    e3g_level  3 classes, E3G low / medium / high: tertiles of the training participants' E3G, recomputed per fold
+    lh         regression of log(1 + LH); MAE in mIU/mL, Pearson r on the log scale
+    e3g        regression of log(1 + E3G); MAE in ng/mL, Pearson r on the log scale
+    lh_surge   binary (accuracy): LH >= 15 mIU/mL (Leiva et al. 2026, ultrasound-confirmed ovulation; --lh-surge to change)
+    e3g_level  3 classes (accuracy), E3G low / medium / high: tertiles of the training participants' E3G, recomputed per fold
 
 For each held-out participant, 8 other participants are held out for early stopping and the rest are used for
 fitting (and for the E3G tertile cutoffs). Reports participant-averaged metrics and metrics pooled over all
-held-out predictions (per-participant AUROC etc. are undefined for people with no surge day).
+held-out predictions (Pearson r per participant needs >= 5 test days, as CS230).
 Requires numpy, pandas, scikit-learn, xgboost.
 """
 from __future__ import annotations
@@ -26,14 +26,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import (accuracy_score, average_precision_score, balanced_accuracy_score, f1_score,
-                             roc_auc_score)
 from xgboost import XGBClassifier, XGBRegressor
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
 LH_SURGE = 15.0                                    # mIU/mL
 E3G_LEVELS = ("low", "medium", "high")
+MIN_DAYS_CORR = 5                                  # rows needed for a Pearson r (as CS230's within-person Spearman)
 # task: (kind, column of y in graph_inputs.npz, unit)
 TASKS = {
     "lh": ("regression", 0, "mIU/mL"),
@@ -164,19 +163,16 @@ def prediction_rows(task: str, model_name: str, meta: pd.DataFrame, y_true: np.n
 # ---------------------------------------------------------------- metrics (same in temporal/)
 
 def score(task: str, g: pd.DataFrame) -> dict:
-    """Metrics for one task from prediction rows; classification metrics need >= 2 true classes."""
+    """Regression: MAE in original units and Pearson r between predicted and measured log(1 + level); r needs
+    >= MIN_DAYS_CORR rows and variation in both (NaN otherwise, e.g. for a constant prediction). Classification:
+    accuracy."""
     kind = TASKS[task][0]
-    yt, yp = g["y_true"].to_numpy(), g["y_pred"].to_numpy()
-    if kind == "regression":
-        err = yp - yt
-        return {"mae": float(np.mean(np.abs(err))), "rmse": float(np.sqrt(np.mean(err ** 2)))}
-    if len(np.unique(yt)) < 2:
-        return {}
-    if kind == "binary":
-        return {"auroc": roc_auc_score(yt, g["p_surge"]), "auprc": average_precision_score(yt, g["p_surge"]),
-                "balanced_accuracy": balanced_accuracy_score(yt, yp), "f1": f1_score(yt, yp, zero_division=0)}
-    return {"accuracy": accuracy_score(yt, yp), "balanced_accuracy": balanced_accuracy_score(yt, yp),
-            "macro_f1": f1_score(yt, yp, average="macro", labels=list(range(len(E3G_LEVELS))), zero_division=0)}
+    yt, yp = g["y_true"].to_numpy(float), g["y_pred"].to_numpy(float)
+    if kind != "regression":
+        return {"accuracy": float(np.mean(yt == yp))}
+    lt, lp = np.log1p(yt), np.log1p(yp)
+    ok = len(yt) >= MIN_DAYS_CORR and np.ptp(lt) > 0 and np.ptp(lp) > 0
+    return {"mae": float(np.mean(np.abs(yp - yt))), "pearson": float(np.corrcoef(lt, lp)[0, 1]) if ok else np.nan}
 
 
 def evaluate(preds: pd.DataFrame, unit: str = "id") -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -184,7 +180,7 @@ def evaluate(preds: pd.DataFrame, unit: str = "id") -> tuple[pd.DataFrame, pd.Da
     per = []
     for (task, model, who), g in preds.groupby(["task", "model", unit], sort=False):
         per += [{"task": task, "model": model, unit: who, "n": len(g), "metric": m, "value": v}
-                for m, v in score(task, g).items()]
+                for m, v in score(task, g).items() if np.isfinite(v)]
     per = pd.DataFrame(per)
     summary = []
     for (task, model), g in preds.groupby(["task", "model"], sort=False):

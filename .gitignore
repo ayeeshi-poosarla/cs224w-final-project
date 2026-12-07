@@ -11,3 +11,4 @@ venv/
 .env
 *.egg-info/
 .ipynb_checkpoints/
+CS224W_Project_Proposal.pdf
