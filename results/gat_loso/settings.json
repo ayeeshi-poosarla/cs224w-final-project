@@ -1,0 +1,45 @@
+{
+ "MODEL":"gat",
+ "SETTING":"loso",
+ "SMOKE_TEST":false,
+ "NEEDED":[
+  "graph_inputs.npz",
+  "examples_index.csv"
+ ],
+ "TASKS":[
+  "lh",
+  "e3g",
+  "lh_surge",
+  "e3g_level"
+ ],
+ "LH_SURGE":15.0,
+ "SEED":42,
+ "N_VAL_SUBJECTS":8,
+ "MIN_TRAIN":10,
+ "HIDDEN":64,
+ "LAYERS":3,
+ "HEADS":4,
+ "DROPOUT":0.2,
+ "LR":0.001,
+ "WEIGHT_DECAY":0.0001,
+ "BATCH_SIZE":128,
+ "MAX_EPOCHS":100,
+ "PATIENCE":15,
+ "RW_STEPS":8,
+ "MIN_DAYS_CORR":5,
+ "MODALITIES":[
+  "heart rate",
+  "nightly temperature",
+  "heart rate variability",
+  "respiratory rate",
+  "sleep",
+  "activity",
+  "glucose",
+  "symptoms"
+ ],
+ "N":3472,
+ "DAYS":7,
+ "M":8,
+ "NF":13,
+ "S":56
+}

@@ -12,3 +12,6 @@ venv/
 *.egg-info/
 .ipynb_checkpoints/
 CS224W_Project_Proposal.pdf
+# per-window predictions contain participants' daily hormone values (restricted mcPHASES data): keep in Drive only
+results/**/predictions*.csv
+results/**/parts/

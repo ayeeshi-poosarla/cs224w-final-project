@@ -1,0 +1,54 @@
+{
+ "MODEL":"gps",
+ "SETTING":"temporal",
+ "SMOKE_TEST":false,
+ "NEEDED":[
+  "graph_inputs.npz",
+  "examples_index.csv",
+  "daily_table_2022_only.csv"
+ ],
+ "TASKS":[
+  "lh",
+  "e3g",
+  "lh_surge",
+  "e3g_level"
+ ],
+ "LH_SURGE":15.0,
+ "SEED":42,
+ "SPLITS":[
+  "days",
+  "preprocessing"
+ ],
+ "TRAIN_DAYS":30,
+ "GAP_DAYS":0,
+ "VAL_DAYS":6,
+ "REFIT":true,
+ "MIN_TRAIN":5,
+ "MIN_TEST":5,
+ "HIDDEN":64,
+ "LAYERS":3,
+ "HEADS":4,
+ "DROPOUT":0.2,
+ "LR":0.001,
+ "WEIGHT_DECAY":0.0001,
+ "BATCH_SIZE":128,
+ "MAX_EPOCHS":100,
+ "PATIENCE":15,
+ "RW_STEPS":8,
+ "MIN_DAYS_CORR":5,
+ "MODALITIES":[
+  "heart rate",
+  "nightly temperature",
+  "heart rate variability",
+  "respiratory rate",
+  "sleep",
+  "activity",
+  "glucose",
+  "symptoms"
+ ],
+ "N":3472,
+ "DAYS":7,
+ "M":8,
+ "NF":13,
+ "S":56
+}
