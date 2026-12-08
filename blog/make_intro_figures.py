@@ -93,6 +93,43 @@ def baselines():
     plt.close(fig)
 
 
+
+def baseline_table_image():
+    """Table 1 of section 1 as an image, because Medium has no tables (writes fig_table_baselines_v1.png)."""
+    t = {s: pd.read_csv(RES / f"comparison_{s}.csv").set_index(["model", "task"]) for s in ("loso", "days")}
+    cols = [("lh", "pearson", "pearson_lo", "pearson_hi"), ("e3g", "pearson", "pearson_lo", "pearson_hi"),
+            ("lh_surge", "balanced_accuracy", "bal_lo", "bal_hi"), ("e3g_level", "balanced_accuracy", "bal_lo", "bal_hi")]
+    rows = [("Leave one participant out", None, None), ("Cycle-day calendar", "loso", "calendar"),
+            ("Ridge / logistic regression", "loso", "linear"), ("Temporal (first 30 days)", None, None),
+            ("Cycle-day calendar", "days", "calendar"), ("Personalized calendar", "days", "person_calendar"),
+            ("Ridge / logistic regression", "days", "linear")]
+    header = ["Baseline", "LH level\n(Pearson r)", "E3G level\n(Pearson r)", "LH surge\n(balanced acc.)", "E3G classes\n(balanced acc.)"]
+    fig, ax = plt.subplots(figsize=(8.6, 2.9)); ax.axis("off")
+    xs = [0.0, 0.36, 0.52, 0.68, 0.84]
+    for x, h in zip(xs, header):
+        ax.text(x, 0.97, h, ha="left", va="top", fontsize=8.5, fontweight="bold", color=INK, transform=ax.transAxes)
+    ax.plot([0, 1], [0.83, 0.83], color=INK, lw=0.8, transform=ax.transAxes)
+    y = 0.77
+    for label, split, model in rows:
+        if split is None:
+            ax.text(0, y, label, ha="left", va="top", fontsize=8.5, style="italic", color=MUTED, transform=ax.transAxes)
+        else:
+            ax.text(0.015, y, label, ha="left", va="top", fontsize=8.5, color=INK, transform=ax.transAxes)
+            for x, (task, m, lo, hi) in zip(xs[1:], cols):
+                r = t[split].loc[(model, task)]
+                ax.text(x, y, f"{r[m]:.2f} [{r[lo]:.2f}, {r[hi]:.2f}]", ha="left", va="top", fontsize=8.5, color=INK,
+                        transform=ax.transAxes)
+        y -= 0.105
+    ax.plot([0, 1], [y + 0.04, y + 0.04], color=INK, lw=0.8, transform=ax.transAxes)
+    fig.savefig(OUT / "fig_table_baselines_v1.png", dpi=250, bbox_inches="tight")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
-    baselines()
+    # each figure is written to its own versioned file; pass the ones to (re)build
+    import sys
+    jobs = {"--cycle": hormones_by_cycle_day, "--baselines": baselines, "--table": baseline_table_image}
+    for flag, fn in jobs.items():
+        if flag in sys.argv:
+            fn()
     print("figures in", OUT)
