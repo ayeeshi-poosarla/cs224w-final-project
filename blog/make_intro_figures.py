@@ -5,7 +5,7 @@ participant's data is shown.
 
 fig_hormones_by_cycle_day   LH and E3G by day since period start: median and interquartile range over all
                             hormone-test days (why a cycle-day calendar is the baseline, and why it is not enough)
-fig_baselines               the baselines on every task and split (95% CIs over participants)
+fig_baselines_v2            the baselines, including Ridge / logistic regression, on every task and split (95% CIs over participants)
 """
 from pathlib import Path
 
@@ -54,9 +54,11 @@ def hormones_by_cycle_day():
 def baselines():
     tabs = {s: pd.read_csv(RES / f"comparison_{s}.csv") for s in ("loso", "days", "preprocessing")}
     split_name = {"loso": "LOSO", "days": "First\n30 days", "preprocessing": "60/20/20\nby date"}
-    col = {"overall_median": "#bbbbbb", "calendar": "#555555", "person_median": "#e3a857", "person_calendar": "#c27c2c"}
+    col = {"overall_median": "#bbbbbb", "calendar": "#555555", "person_median": "#e3a857", "person_calendar": "#c27c2c",
+           "linear": "#2a9d8f"}
     name = {"overall_median": "Population median / majority class", "calendar": "Cycle-day calendar",
-            "person_median": "Person's median / usual class", "person_calendar": "Personalized calendar"}
+            "person_median": "Person's median / usual class", "person_calendar": "Personalized calendar",
+            "linear": "Ridge / logistic regression"}
     panels = [("lh", "pearson", "LH level: Pearson r"), ("e3g", "pearson", "E3G level: Pearson r"),
               ("lh_surge", "balanced_accuracy", "LH surge: balanced accuracy"),
               ("e3g_level", "balanced_accuracy", "E3G low/mid/high: balanced acc.")]
@@ -69,7 +71,7 @@ def baselines():
                 r = tabs[s][(tabs[s].task == task) & (tabs[s].model == m)]
                 if r.empty or not np.isfinite(r[metric].iloc[0]):
                     continue
-                x = i + (j - 1.5) * 0.17
+                x = i + (j - 2) * 0.15
                 ax.plot([x, x], [r[lo_hi[metric][0]].iloc[0], r[lo_hi[metric][1]].iloc[0]], color=col[m], lw=1.6)
                 ax.scatter(x, r[metric].iloc[0], color=col[m], s=26, zorder=3, edgecolor="white", lw=0.8, label=name[m])
         chance = {"pearson": 0, "balanced_accuracy": 0.5 if task == "lh_surge" else 1 / 3}[metric]
@@ -84,14 +86,13 @@ def baselines():
         for hh, ll in zip(*ax.get_legend_handles_labels()):
             if ll not in l:
                 h.append(hh); l.append(ll)
-    fig.legend(h, l, loc="lower center", ncol=4, frameon=False, bbox_to_anchor=(0.5, -0.04), fontsize=8)
+    fig.legend(h, l, loc="lower center", ncol=5, frameon=False, bbox_to_anchor=(0.5, -0.04), fontsize=8)
     fig.tight_layout(rect=(0, 0.07, 1, 1))
     for ext in ("png", "pdf"):
-        fig.savefig(OUT / f"fig_baselines.{ext}", dpi=250, bbox_inches="tight")
+        fig.savefig(OUT / f"fig_baselines_v2.{ext}", dpi=250, bbox_inches="tight")
     plt.close(fig)
 
 
 if __name__ == "__main__":
-    hormones_by_cycle_day()
     baselines()
     print("figures in", OUT)

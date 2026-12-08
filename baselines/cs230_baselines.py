@@ -15,6 +15,10 @@ Baselines (definitions as in CS230 baselines/run_baselines.py):
   person_median     temporal only: the person's training median / most common class
   person_calendar   temporal only: regression: person's median + (calendar - overall median);
                     classification: p(c | day) p(c | person) / p(c), predicted class as for the calendar
+  linear            the window flattened to one row (each node's 13 values, 0 where missing, and the 13 observed
+                    flags, real feature slots only), standardized; Ridge regression, or logistic regression with
+                    balanced class weights. The penalty is chosen by 5-fold cross-validation grouped by participant
+                    inside the training rows only
 In LOSO the held-out person has no training days, so the person baselines do not exist there.
 
 Splits, labels and test windows are copied from the model notebooks (gat_loso.ipynb, gat_temporal.ipynb):
@@ -29,6 +33,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.model_selection import GridSearchCV, GroupKFold
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA, OUT = ROOT / "data", ROOT / "results"
@@ -41,6 +49,13 @@ E3G_LEVELS = ("low", "medium", "high")
 
 with np.load(DATA / "graph_inputs.npz", allow_pickle=False) as d:
     Y = d["y"].astype(np.float64)                       # log1p(LH), log1p(E3G); NaN = not measured
+    _v, _f, _names = d["node_features"].astype(np.float64), d["feature_present"].astype(bool), d["feature_names"]
+_real = _names != ""                                    # [8 modalities, 13] real feature slots
+_n = len(Y)
+XFLAT = np.concatenate([np.where(_f, _v, 0.0)[:, :, _real].reshape(_n, -1),
+                        _f[:, :, _real].reshape(_n, -1).astype(np.float64)], axis=1)
+del _v, _f
+ALPHAS, CS = np.logspace(-2, 4, 7), np.logspace(-4, 1, 6)
 index = pd.read_csv(DATA / "examples_index.csv", dtype={"id": str})
 ids = index["id"].to_numpy(dtype=str)
 
@@ -82,7 +97,7 @@ def fit_predict(task, labels, train, test, personal):
     kind = TASK_INFO[task][0]
     k = 1 if kind == "regression" else (2 if kind == "binary" else 3)
     have = train & np.isfinite(CDAY)
-    out = {}
+    out = {"linear": fit_linear(kind, labels, train, test)}
     if kind == "regression":
         overall = float(np.median(labels[train]))
         prof = pd.Series(labels[have]).groupby(CDAY[have]).median()
@@ -106,6 +121,19 @@ def fit_predict(task, labels, train, test, personal):
         comb = p_day * p_person / np.maximum(prior, 1e-9)
         out["person_calendar"] = comb / comb.sum(1, keepdims=True)
     return out, k
+
+
+def fit_linear(kind, labels, train, test):
+    """Ridge (log scale) or balanced logistic regression on the flattened window; penalty by participant-grouped CV."""
+    Xtr, ytr, groups = XFLAT[train], labels[train], ids[train]
+    splits = list(GroupKFold(n_splits=min(5, len(np.unique(groups)))).split(Xtr, ytr, groups))
+    if kind == "regression":
+        pipe, grid, scoring = make_pipeline(StandardScaler(), Ridge()), {"ridge__alpha": ALPHAS}, "neg_mean_squared_error"
+    else:
+        pipe = make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000))
+        grid, scoring = {"logisticregression__C": CS}, "balanced_accuracy"
+    model = GridSearchCV(pipe, grid, cv=splits, scoring=scoring, n_jobs=-1).fit(Xtr, ytr.astype(int) if kind != "regression" else ytr)
+    return model.predict(XFLAT[test]) if kind == "regression" else model.predict_proba(XFLAT[test])
 
 
 def rows_table(task, model, test_idx, labels, pred, cuts, prior=None):

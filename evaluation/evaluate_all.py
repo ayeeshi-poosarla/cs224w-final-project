@@ -20,7 +20,7 @@ from sklearn.metrics import balanced_accuracy_score, roc_auc_score
 ROOT = Path(__file__).resolve().parents[1]
 RES = ROOT / "results"
 MODELS = ["gcn", "rgcn", "gat", "gps"]
-BASELINES = ["overall_median", "calendar", "person_median", "person_calendar"]
+BASELINES = ["overall_median", "calendar", "person_median", "person_calendar", "linear"]
 TASKS = ["lh", "e3g", "lh_surge", "e3g_level"]
 SPLITS = {"loso": ("loso", "predictions.csv"), "days": ("temporal", "predictions_days.csv"),
           "preprocessing": ("temporal", "predictions_preprocessing.csv")}
@@ -81,7 +81,7 @@ def score(split):
                 r["accuracy"] = float((g.y_true == g.y_pred).mean())
                 r["balanced_accuracy"], r["bal_lo"], r["bal_hi"] = boot_pooled(
                     g, lambda s: balanced_accuracy_score(s.y_true, s.y_pred))
-                if task == "lh_surge" and model not in ("overall_median", "person_median"):
+                if task == "lh_surge" and model not in ("overall_median", "person_median"):  # constant predictors have no AUROC
                     r["auroc"], r["auroc_lo"], r["auroc_hi"] = boot_pooled(g, lambda s: roc_auc_score(s.y_true, s.p_surge))
             rows.append(r)
     return pd.DataFrame(rows)
