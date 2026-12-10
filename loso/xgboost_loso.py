@@ -47,6 +47,7 @@ MIN_VAL = 5                                        # fewer observed validation l
 
 
 def parse_args() -> argparse.Namespace:
+    """command-line options."""
     here = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--input-dir", type=Path, default=here.parent / "processing" / "output" / "cs224w_2022_only")
@@ -127,10 +128,12 @@ def xgb_predict(kind: str, X_tr, y_tr, X_va, y_va, X_te, n_classes: int, seed: i
         return probs, None
     remap = {c: i for i, c in enumerate(classes)}      # XGBoost needs labels 0..k-1
     yt = np.array([remap[int(c)] for c in y_tr])
+    # drop validation rows whose class never appears in training
     keep = np.isin(y_va.astype(int), classes)
     yv = np.array([remap[int(c)] for c in y_va[keep]])
     use_val = len(yv) >= MIN_VAL
     if len(classes) == 2:
+        # two classes: weight the positive class by negatives / positives to balance them
         pos = yt.sum()
         params.update(objective="binary:logistic", scale_pos_weight=(len(yt) - pos) / pos)
     else:
@@ -194,6 +197,7 @@ def evaluate(preds: pd.DataFrame, unit: str = "id") -> tuple[pd.DataFrame, pd.Da
 
 
 def print_summary(summary: pd.DataFrame, title: str) -> None:
+    """print the participant mean and pooled value of each metric, per task and model."""
     print(f"\n=== {title} (participant mean | pooled over all test windows) ===")
     for task, g in summary.groupby("task", sort=False):
         unit = TASKS[task][2]
@@ -205,6 +209,7 @@ def print_summary(summary: pd.DataFrame, title: str) -> None:
 # ---------------------------------------------------------------- LOSO
 
 def run_loso(X, y, index, feature_names, args):
+    """hold out one participant at a time, fit XGBoost and the training baseline, and collect the outputs."""
     ids = index["id"].to_numpy(dtype=str)
     meta = index[["id", "study_interval", "day_in_study"]]
     subjects = np.array(sorted(np.unique(ids), key=lambda s: (0, int(s)) if s.isdigit() else (1, s)))
@@ -214,6 +219,7 @@ def run_loso(X, y, index, feature_names, args):
     n_models = dict.fromkeys(args.tasks, 0)
 
     for pid in subjects:
+        # pick validation participants for early stopping, never the held-out one
         pool = subjects[subjects != pid]
         n_val = min(args.n_val_subjects, max(1, len(pool) // 5))
         val_ids = rng.choice(pool, size=n_val, replace=False)
@@ -242,12 +248,14 @@ def run_loso(X, y, index, feature_names, args):
                 line.append(f"{task} {k}={s[k]:.3f}")
         print(f"LOSO held-out {pid:>3}: " + "  ".join(line))
 
+    # average feature importance over the fitted models
     imp = pd.DataFrame([{"task": t, "feature": f, "importance": v / n_models[t]}
                         for t in args.tasks if n_models[t] for f, v in zip(feature_names, importance[t])])
     return pd.concat(preds, ignore_index=True), imp, pd.DataFrame(cutoffs)
 
 
 def main() -> None:
+    """run LOSO, print the summary and write the output csv files."""
     args = parse_args()
     X, y, index, feature_names = load_inputs(args.input_dir)
     print(f"Examples={len(X)} ({len({f.split('_', 1)[0] for f in feature_names})}-day windows)  "

@@ -74,6 +74,7 @@ def windows(t):
     for (pid, _), part in t.groupby(PR):
         part = part.sort_values("day_in_study").reset_index(drop=True)
         assert (np.diff(part.day_in_study) == 1).all(), "the daily table must have one row per consecutive day"
+        # scale as the shared preprocessing does, and record what was observed before forward-filling
         v = pd.concat([pp.scaled(part, sensor), pp.diary_scaled(part, diary)], axis=1)[feats]
         observed = v.notna().to_numpy()
         v[sensor] = v[sensor].ffill(limit=pp.FILL_DAYS)
@@ -82,6 +83,7 @@ def windows(t):
         dsp_obs = np.isfinite(dsp)
         dsp_val = np.where(dsp_obs, np.minimum(dsp, CYCLE_DAY_CAP) / CYCLE_DAY_CAP, 0).astype(np.float32)
         full = np.column_stack([values, dsp_val, observed.astype(np.float32), dsp_obs.astype(np.float32)])
+        # pad 6 empty days in front so the window for row j covers days j-6 to j, even at the start of the record
         full = np.vstack([np.zeros((DAYS - 1, full.shape[1]), np.float32), full])
         for j in np.flatnonzero(part.lh.notna().to_numpy() | part.estrogen.notna().to_numpy()):
             X.append(full[j:j + DAYS])
@@ -91,6 +93,7 @@ def windows(t):
 
 
 def main():
+    """build cycle_day.csv and cnn_gru_windows_7d.npz from the preprocessing outputs."""
     t = pd.read_csv(OUTPUT / "daily_table_2022_only.csv", dtype={"id": str})
     index = pd.read_csv(OUTPUT / "cs224w_2022_only" / "examples_index.csv", dtype={"id": str})
     out = OUTPUT / "baseline_inputs"

@@ -28,6 +28,7 @@ WINDOW_DAYS = 7                                   # preprocessing default (--day
 
 
 def parse_args() -> argparse.Namespace:
+    """command-line options."""
     here = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--input-dir", type=Path,
@@ -128,6 +129,7 @@ def fit_predict(X_tr, y_tr, train_days, X_te, inner_splits, fallback_alpha, clip
         search.fit(X_tr, y_tr)
         model, alpha = search.best_estimator_, search.best_params_["ridge__alpha"]
     else:
+        # too few training windows for chronological folds: use the fallback alpha
         model = pipe.set_params(ridge__alpha=fallback_alpha).fit(X_tr, y_tr)
         alpha = fallback_alpha
     z = model.predict(X_te)
@@ -137,6 +139,7 @@ def fit_predict(X_tr, y_tr, train_days, X_te, inner_splits, fallback_alpha, clip
 
 
 def run_temporal(X, y, index, rel_day, args) -> pd.DataFrame:
+    """fit one Ridge model per participant and interval on early windows and score it on later ones."""
     rows = []
     keys = index[["id", "study_interval"]].drop_duplicates()
     keys = sorted(map(tuple, keys.to_numpy()), key=lambda k: ((0, int(k[0])) if k[0].isdigit() else (1, k[0]), k[1]))
@@ -172,6 +175,7 @@ def run_temporal(X, y, index, rel_day, args) -> pd.DataFrame:
 
 
 def summarize(metrics: pd.DataFrame) -> None:
+    """print the mean MAE and RMSE over participants."""
     if metrics.empty:
         print("No participant-interval met the temporal split criteria.")
         return
@@ -185,6 +189,7 @@ def summarize(metrics: pd.DataFrame) -> None:
 
 
 def main() -> None:
+    """load the inputs, run the temporal split and write linear_metrics.csv."""
     args = parse_args()
     X, y, index, feature_names = load_inputs(args.input_dir)
     rel_day = relative_days(index, args.input_dir)

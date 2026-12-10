@@ -34,6 +34,7 @@ def modality_groups(channels):
 
 
 class SequenceModel(nn.Module):
+    """1D CNN or GRU encoder over the days of the window, then dropout and a linear head."""
     def __init__(self, kind, n_channels, n_out, channels=24, hidden=24, dropout=0.2, **_):
         super().__init__()
         self.kind = kind
@@ -47,6 +48,7 @@ class SequenceModel(nn.Module):
         self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(size, n_out))
 
     def forward(self, x):
+        """x: [batch, days, channels] -> [batch, n_out]."""
         if self.kind == "cnn":
             z = self.encoder(x.transpose(1, 2))
             z = torch.cat((z[:, :, -1], z.mean(dim=2)), dim=1)
@@ -57,6 +59,7 @@ class SequenceModel(nn.Module):
 
 
 def loss_fn(kind, class_weights=None, loss="mse"):
+    """masked loss for regression (NaN targets are skipped) or class-weighted cross-entropy for classification."""
     if kind == "regression" and loss == "l1":
         def masked_l1(pred, y):                       # absolute error: targets the median, matching MAE
             mask = torch.isfinite(y)
@@ -92,6 +95,7 @@ def fit(x, y, arch, task_kind, n_out, settings, groups, seed, max_epochs, valida
         batch_losses = []
         for idx in torch.randperm(len(xt)).split(C.BATCH_SIZE):
             batch = xt[idx].clone()
+            # modality dropout: zero out whole streams at random for each example
             if md_p:
                 keep = torch.rand((len(idx), len(groups))) >= md_p
                 keep[~keep.any(dim=1), 0] = True                     # keep Fitbit if all would be dropped
@@ -119,6 +123,7 @@ def fit(x, y, arch, task_kind, n_out, settings, groups, seed, max_epochs, valida
 
 
 def predict(model, x, task_kind):
+    """predicted values and class probabilities (None for regression) for x."""
     with torch.no_grad():
         out = model(torch.from_numpy(x))
     if task_kind == "regression":

@@ -30,6 +30,7 @@ rng = np.random.default_rng(0)
 
 
 def load(split):
+    """stack every model's and baseline's test predictions for one split into one table."""
     setting, fname = SPLITS[split]
     frames = [pd.read_csv(RES / f"{m}_{setting}" / fname, dtype={"id": str}) for m in MODELS]
     frames.append(pd.read_csv(RES / f"baselines_{setting}" / fname, dtype={"id": str}))
@@ -51,6 +52,7 @@ def per_participant_reg(g):
 
 
 def boot_mean(v):
+    """mean of the per-participant values, with a 95% bootstrap CI over participants."""
     v = v[np.isfinite(v)]
     b = rng.choice(v, (N_BOOT, len(v))).mean(1)
     return v.mean(), *np.percentile(b, [2.5, 97.5])
@@ -66,12 +68,14 @@ def boot_pooled(g, fn):
         s = pd.concat([groups[k] for k in rng.choice(keys, len(keys))])
         try:
             vals.append(fn(s))
+        # skip resamples where the metric is undefined, for example AUROC when only one class is drawn
         except ValueError:
             continue
     return est, *np.percentile(vals, [2.5, 97.5])
 
 
 def score(split):
+    """every metric for every model and task on one split, one row per model and task."""
     preds = load(split)
     rows = []
     for task in TASKS:
@@ -92,6 +96,7 @@ def score(split):
 
 
 def fmt(v, lo, hi, d=2):
+    """format a value with its CI, or a dash if it is missing."""
     return f"{v:.{d}f} [{lo:.{d}f}, {hi:.{d}f}]" if np.isfinite(v) else "–"
 
 
@@ -104,10 +109,12 @@ if __name__ == "__main__":
     for split in SPLITS:
         t = score(split)
         t.to_csv(RES / f"comparison{tag}_{split}.csv", index=False)
+        # tasks in TASKS order, then baselines before the graph models
         t = t.sort_values(["task", "model"], key=lambda s: s.map(order) if s.name == "model" else s.map(TASKS.index))
         md += [f"## {split}", "", "| Task | Model | MAE | Pearson r | Accuracy | Balanced accuracy | AUROC |", "|---|---|---|---|---|---|---|"]
         for _, r in t.iterrows():
             g = lambda k: r.get(k, np.nan)
+            # accuracy is printed without fmt, so a missing value shows as nan and is swapped for a dash
             md.append(f"| {r.task} | {r.model} | {fmt(g('mae'), g('mae_lo'), g('mae_hi'), 1 if r.task == 'e3g' else 2)} | "
                       f"{fmt(g('pearson'), g('pearson_lo'), g('pearson_hi'))} | "
                       f"{g('accuracy'):.2f} | " .replace("nan", "–") +

@@ -22,6 +22,7 @@ plt.rcParams.update({"font.family": "sans-serif", "font.size": 9, "axes.edgecolo
 
 
 def hormones_by_cycle_day():
+    """median and middle 50% of LH and E3G by day since period start, over all hormone-test days."""
     keys = ["id", "study_interval", "day_in_study"]
     d = pd.read_csv(DATA / "daily_table_2022_only.csv", usecols=keys + ["lh", "estrogen"], dtype={"id": str})
     d = d.merge(pd.read_csv(DATA / "baseline_inputs" / "cycle_day.csv", dtype={"id": str}), on=keys, how="left")
@@ -75,6 +76,7 @@ def all_baselines():
                 r = tabs[s][(tabs[s].task == task) & (tabs[s].model == m)]
                 if r.empty or not np.isfinite(r[metric].iloc[0]):
                     continue
+                # spread the 7 baselines side by side around each split's tick
                 x = i + (j - 3) * 0.11
                 ax.plot([x, x], [r[lo_hi[metric][0]].iloc[0], r[lo_hi[metric][1]].iloc[0]], color=col[m], lw=1.3)
                 ax.scatter(x, r[metric].iloc[0], color=col[m], s=18, zorder=3, edgecolor="white", lw=0.6, label=name[m])
@@ -85,6 +87,7 @@ def all_baselines():
         ax.grid(axis="y", color=GRID, lw=0.6); ax.set_axisbelow(True)
         for s in ("top", "right"):
             ax.spines[s].set_visible(False)
+    # one shared legend: each baseline once, collected across the panels
     h, l = [], []
     for ax in axes:
         for hh, ll in zip(*ax.get_legend_handles_labels()):
@@ -96,6 +99,7 @@ def all_baselines():
         fig.savefig(OUT / f"fig_baselines_v3.{ext}", dpi=250, bbox_inches="tight")
     plt.close(fig)
 
+    # table image: a section per split, a row per baseline with value [95% CI]
     t = {s: tabs[s].set_index(["model", "task"]) for s in ("loso", "days")}
     cols = [("lh", "pearson", "pearson_lo", "pearson_hi"), ("e3g", "pearson", "pearson_lo", "pearson_hi"),
             ("lh_surge", "balanced_accuracy", "bal_lo", "bal_hi"), ("e3g_level", "balanced_accuracy", "bal_lo", "bal_hi")]

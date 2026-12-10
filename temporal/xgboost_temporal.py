@@ -53,6 +53,7 @@ VAL_SHARE = 0.2                                    # days split: last 20% of tra
 
 
 def parse_args() -> argparse.Namespace:
+    """command-line options."""
     here = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--input-dir", type=Path, default=here.parent / "processing" / "output" / "cs224w_2022_only")
@@ -139,10 +140,12 @@ def xgb_predict(kind: str, X_tr, y_tr, X_va, y_va, X_te, n_classes: int, seed: i
         return probs, None
     remap = {c: i for i, c in enumerate(classes)}      # XGBoost needs labels 0..k-1
     yt = np.array([remap[int(c)] for c in y_tr])
+    # drop validation rows whose class never appears in training
     keep = np.isin(y_va.astype(int), classes)
     yv = np.array([remap[int(c)] for c in y_va[keep]])
     use_val = len(yv) >= MIN_VAL
     if len(classes) == 2:
+        # two classes: weight the positive class by negatives / positives to balance them
         pos = yt.sum()
         params.update(objective="binary:logistic", scale_pos_weight=(len(yt) - pos) / pos)
     else:
@@ -206,6 +209,7 @@ def evaluate(preds: pd.DataFrame, unit: str = "id") -> tuple[pd.DataFrame, pd.Da
 
 
 def print_summary(summary: pd.DataFrame, title: str) -> None:
+    """print the participant mean and pooled value of each metric, per task and model."""
     print(f"\n=== {title} (participant mean | pooled over all test windows) ===")
     for task, g in summary.groupby("task", sort=False):
         unit = TASKS[task][2]
@@ -257,6 +261,8 @@ def carve_validation(rows: np.ndarray, day: np.ndarray, window: int) -> tuple[np
 
 
 def run_temporal(X, y, index, rel_day, feature_names, args):
+    """fit XGBoost and the person's training baseline per participant and interval, and collect the outputs."""
+    # window length in days, counted from the d-6 ... d0 prefixes of the feature names
     window = len({f.split("_", 1)[0] for f in feature_names})
     ids, intervals = index["id"].to_numpy(dtype=str), index["study_interval"].to_numpy()
     day = index["day_in_study"].to_numpy()
@@ -284,6 +290,7 @@ def run_temporal(X, y, index, rel_day, feature_names, args):
             obs = member & np.isfinite(lab)
             tr = np.flatnonzero(obs & train_all)
             te = np.flatnonzero(obs & test_all)
+            # the preprocessing split has its own validation rows. the days split takes them from the end of training
             if args.split == "preprocessing":
                 va = np.flatnonzero(obs & val_all)
                 fit = tr
@@ -307,12 +314,14 @@ def run_temporal(X, y, index, rel_day, feature_names, args):
 
     if not preds:
         raise RuntimeError("No participant-interval met the temporal split criteria")
+    # average feature importance over the fitted models
     imp = pd.DataFrame([{"task": t, "feature": f, "importance": v / n_models[t]}
                         for t in args.tasks if n_models[t] for f, v in zip(feature_names, importance[t])])
     return pd.concat(preds, ignore_index=True), imp, cutoffs
 
 
 def main() -> None:
+    """load the inputs, run the temporal split, print the summary and write the output csv files."""
     args = parse_args()
     X, y, index, feature_names = load_inputs(args.input_dir)
     rel_day = relative_days(index, args.input_dir)

@@ -52,6 +52,7 @@ def graph_construction():
     ax.text(D - 1, -0.75, "target day: predict LH, E3G", ha="center", va="bottom", fontsize=7.5, color=INK)
     ax.set_xticks(range(D)); ax.set_xticklabels([f"t−{D - 1 - d}" if d < D - 1 else "t" for d in range(D)])
     ax.set_yticks(range(M)); ax.set_yticklabels(MODALITIES)
+    # y axis is flipped so the first modality is on top, with room above for the target-day label
     ax.set_ylim(M - 0.4, -1.1)
     for s in ax.spines.values():
         s.set_visible(False)

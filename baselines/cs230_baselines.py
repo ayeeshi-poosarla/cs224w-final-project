@@ -97,6 +97,7 @@ def fit_predict(task, labels, train, test, personal):
     """Baseline predictions for the test rows: {name: log-scale values (regression) or class probabilities}."""
     kind = TASK_INFO[task][0]
     k = 1 if kind == "regression" else (2 if kind == "binary" else 3)
+    # the calendar baselines can only learn from training rows whose cycle day is known
     have = train & np.isfinite(CDAY)
     out = {"linear": fit_linear(kind, labels, train, test)}
     if kind == "regression":
@@ -158,12 +159,14 @@ def rows_table(task, model, test_idx, labels, pred, cuts, prior=None):
 
 
 def run_loso():
+    """leave one participant out (same validation participants as the notebooks) and write predictions.csv."""
     subjects = np.array(sorted(np.unique(ids), key=lambda s: (0, int(s)) if s.isdigit() else (1, s)))
     rng = np.random.default_rng(SEED)                   # same draws, in the same order, as the notebooks
     val_ids = {pid: rng.choice(subjects[subjects != pid], size=min(N_VAL_SUBJECTS, max(1, (len(subjects) - 1) // 5)),
                                replace=False) for pid in subjects}
     rows = []
     for pid in subjects:
+        # training rows: everyone except the held-out person and their validation participants
         fit_rows = ~np.isin(ids, val_ids[pid]) & (ids != pid)
         for task in TASKS:
             labels, cuts = make_labels(task, fit_rows)
@@ -180,6 +183,7 @@ def run_loso():
 
 
 def run_temporal():
+    """train on earlier days and test on later days, for both temporal splits, and write predictions_<split>.csv."""
     d = OUT / "baselines_temporal"
     d.mkdir(parents=True, exist_ok=True)
     for split in ["days", "preprocessing"]:
@@ -192,6 +196,7 @@ def run_temporal():
         for task in TASKS:
             labels, cuts = make_labels(task, train_rows)
             obs = np.isfinite(labels)
+            # keep only participants with enough labelled windows on both sides of the split
             n_tr = pd.Series(train_rows & obs).groupby(ids).sum()
             n_te = pd.Series(test_rows & obs).groupby(ids).sum()
             keep = np.isin(ids, n_tr.index[(n_tr >= MIN_TRAIN) & (n_te >= MIN_TEST)])

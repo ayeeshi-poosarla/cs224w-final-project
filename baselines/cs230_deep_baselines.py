@@ -53,10 +53,12 @@ def train_predict(task, labels, fit_rows, val_rows, test_rows, refit_rows, model
     if kind == "regression":
         mu, sd = float(np.mean(labels[fit_rows])), float(np.std(labels[fit_rows])) + 1e-6
         y = (labels - mu) / sd
+    # class weights w_c = N / (k N_c), counted on the rows the final model is trained on
     cw = None
     if kind != "regression":
         counts = np.bincount(labels[refit_rows if refit_rows is not None else fit_rows].astype(int), minlength=k)
         cw = torch.tensor(counts.sum() / (k * np.maximum(counts, 1)), dtype=torch.float32)
+    # the first fit finds the best epoch by early stopping. then train again from scratch for that many epochs
     _, best_epoch, _ = fit(X[fit_rows], y[fit_rows], arch, task_kind, k, SETTINGS[arch], GROUPS, seed, MAX_EPOCHS,
                            validation=(X[val_rows], y[val_rows]), md_p=md_p, class_weights=cw)
     model, _, _ = fit(X[refit_rows if refit_rows is not None else fit_rows],
@@ -87,6 +89,8 @@ def pieces(setting):
         s = B.index["split_by_time"].to_numpy(dtype=str)
         fit_rows, val_rows, train_rows, test_rows = s == "train", s == "validation", s == "train", s == "test"
     else:
+        # days split: validate on the last 6 training days, and fit only on windows ending 7+ days before them
+        # so no day is in both a fitting and a validation window
         val_start = B.TRAIN_DAYS - VAL_DAYS + 1
         train_rows = B.REL_DAY <= B.TRAIN_DAYS
         fit_rows, val_rows, test_rows = B.REL_DAY <= val_start - 7, train_rows & (B.REL_DAY >= val_start), B.REL_DAY > B.TRAIN_DAYS
@@ -102,6 +106,7 @@ def pieces(setting):
 
 
 def main():
+    """train every model and piece not yet in parts/, then merge the parts into one predictions file per setting."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--settings", nargs="+", default=["days", "preprocessing", "loso"])
     ap.add_argument("--seeds", type=int, default=3)

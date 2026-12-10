@@ -64,10 +64,12 @@ LOG = []   # what each cleaning step removed, written to cleaning_summary.csv
 
 
 def log(step, rnd, n, detail=""):
+    """record how many rows or days one cleaning step changed, for the cleaning summary."""
     LOG.append({"step": step, "study_interval": rnd, "n": int(n), "detail": detail})
 
 
 def minutes(day, clock):
+    """minutes since the start of the study, from a study day and a clock time."""
     return day.to_numpy() * 1440 + pd.to_timedelta(clock, errors="coerce").dt.total_seconds().to_numpy() / 60
 
 
@@ -96,18 +98,22 @@ def heart_rate(data):
     cache = OUT / "heart_rate_daily_stats.csv"
     if not cache.exists():
         parts = []
+        # read the big file in chunks and keep per-minute counts, sums and sums of squares,
+        # so the daily mean and SD can be rebuilt without holding every reading in memory
         for i, c in enumerate(pd.read_csv(data / "heart_rate.csv", usecols=KEYS + ["timestamp", "bpm"], chunksize=CHUNK)):
             c = c.dropna(subset=["bpm"])
             c["minute"] = c.timestamp.str.slice(0, 2).astype(int) * 60 + c.timestamp.str.slice(3, 5).astype(int)
             c["sq"] = c.bpm.astype(float) ** 2
             parts.append(c.groupby(KEYS + ["minute"]).agg(n=("bpm", "size"), s=("bpm", "sum"), ss=("sq", "sum")))
             print(f"  heart_rate.csv chunk {i + 1}", flush=True)
+        # a minute can be split across two chunks, so sum per minute first, then per day
         m = pd.concat(parts).groupby(level=[0, 1, 2, 3]).sum()
         d = m.groupby(level=[0, 1, 2]).agg(n=("n", "sum"), s=("s", "sum"), ss=("ss", "sum"), minutes=("n", "size"))
         d.reset_index().to_csv(cache, index=False)
     d = pd.read_csv(cache).set_index(KEYS)
     d = d[d.index.get_level_values("study_interval") == 2022] if ROUNDS == "2022" else d
     mean = d.s / d.n
+    # SD from the sums: sqrt(mean of squares - square of mean)
     sd = np.sqrt((d.ss / d.n - mean ** 2).clip(lower=0))
     worn = d.minutes / 60 >= MIN_WEAR_HOURS
     for r in (2022, 2024):
@@ -118,6 +124,7 @@ def heart_rate(data):
 
 
 def resting_hr(data):
+    """daily resting heart rate, without Fitbit's 0 (no estimate) values."""
     r = read(data, "resting_heart_rate.csv", KEYS + ["value"])
     for rnd, g in r.groupby("study_interval"):
         log("resting heart rate of 0 set to missing", rnd, (g.value == 0).sum(), "Fitbit's code for no estimate")
@@ -126,6 +133,7 @@ def resting_hr(data):
 
 
 def main_sleeps(data):
+    """main sleeps of at least 180 min, with start and end in study minutes, keyed to the day the sleep ends."""
     s = read(data, "sleep.csv", ["id", "study_interval", "sleep_start_day_in_study", "sleep_start_timestamp",
                                  "sleep_end_day_in_study", "sleep_end_timestamp", "minutesasleep", "efficiency",
                                  "mainsleep"], key_time="sleep_start_timestamp")
@@ -138,6 +146,7 @@ def main_sleeps(data):
 
 
 def sleep(sleeps):
+    """minutes asleep and sleep efficiency per day, averaged if a day has more than one main sleep."""
     g = sleeps.groupby(KEYS)
     return pd.DataFrame({"sleep_minutes": g.minutesasleep.mean(), "sleep_efficiency": g.efficiency.mean()})
 
@@ -153,6 +162,7 @@ def hrv(data, sleeps):
         if s.empty:
             continue
         t = minutes(g.day_in_study, g.timestamp)
+        # match each reading to the last sleep that started before it, keep it if it is before that sleep ends
         i = np.clip(np.searchsorted(s.start.to_numpy(), t, side="right") - 1, 0, len(s) - 1)
         inside = (t >= s.start.to_numpy()[i]) & (t < s.end.to_numpy()[i])
         out.append(pd.DataFrame({"id": key[0], "study_interval": key[1], "day_in_study": s.day_in_study.to_numpy()[i][inside],
@@ -161,6 +171,7 @@ def hrv(data, sleeps):
 
 
 def temperature(data):
+    """nightly skin temperature, assigned to the day the sleep ends."""
     c = read(data, "computed_temperature.csv", ["id", "study_interval", "sleep_end_day_in_study", "sleep_start_timestamp",
                                                 "type", "nightly_temperature"], key_time="sleep_start_timestamp")
     c = c[c.type == "SKIN"].rename(columns={"sleep_end_day_in_study": "day_in_study"})
@@ -168,6 +179,7 @@ def temperature(data):
 
 
 def respiration(data):
+    """breathing rate during sleep, without Fitbit's 0 and -1 (no estimate) values."""
     r = read(data, "respiratory_rate_summary.csv", KEYS + ["timestamp", "full_sleep_breathing_rate"], key_time="timestamp")
     for rnd, g in r.groupby("study_interval"):
         log("breathing rate of 0 or -1 set to missing", rnd, (g.full_sleep_breathing_rate <= 0).sum(), "Fitbit's code for no estimate")
@@ -176,6 +188,7 @@ def respiration(data):
 
 
 def activity(data):
+    """light, moderate and very active minutes, and total steps per day."""
     a = read(data, "active_minutes.csv", KEYS + ["lightly", "moderately", "very"])
     a = a.groupby(KEYS).mean().rename(columns={"lightly": "light_minutes", "moderately": "moderate_minutes", "very": "very_minutes"})
     s = read(data, "steps.csv", KEYS + ["timestamp", "steps"], key_time="timestamp")
@@ -183,6 +196,7 @@ def activity(data):
 
 
 def glucose(data):
+    """daily glucose mean, SD, min and max in mmol/L, keeping days with at least 70% of the readings."""
     g = read(data, "glucose.csv", KEYS + ["timestamp", "glucose_value"], key_time="timestamp")
     med = g.groupby("id").glucose_value.median()
     mgdl = med[med > 30].index                                              # [2.4] participants recorded in mg/dL
@@ -196,6 +210,7 @@ def glucose(data):
 
 
 def diary(data):
+    """LH, E3G, phase and diary answers per day, with text answers mapped to numbers."""
     h = pd.read_csv(data / "hormones_and_selfreport.csv")
     h = h[h.study_interval == 2022] if ROUNDS == "2022" else h
     d = h[KEYS + ["phase"]].copy()
@@ -210,6 +225,7 @@ def diary(data):
 
 
 def build(data):
+    """join every daily feature onto one row per participant-day."""
     d = diary(data)
     # each person-round: every day from the first to the last diary row (as in the preliminary code)
     grid = pd.MultiIndex.from_tuples([(p, r, day) for (p, r), g in d.groupby(PR)
@@ -247,11 +263,14 @@ def split_by_time(days, gap):
 
 
 def diary_scaled(part, diary):
+    """divide each diary item by its scale maximum so it runs from 0 to 1."""
     return part[diary] / pd.Series({c: DIARY_MAX.get(c, 5) for c in diary})
 
 
 def scaled(part, features):
     """z-score each column with the mean and SD of the previous days only."""
+    # shift by one day so a day is not part of its own mean and SD. values stay missing until 3 earlier days have a value,
+    # and an SD of about 0 becomes missing so nothing is divided by 0
     hist = part[features].shift()
     exp = hist.expanding(min_periods=MIN_HISTORY)
     sd = exp.std(ddof=0).where(lambda s: s > 1e-8)
@@ -267,6 +286,7 @@ MODALITIES = ["heart rate", "nightly temperature", "heart rate variability", "re
 # ---------------------------------------------------------------- graph inputs
 
 def graph_inputs(t, days, gap_days, name):
+    """build the node grid, masks and targets for every hormone day and save them to graph_inputs.npz."""
     fm = pd.DataFrame([{"feature": f, "modality": m, "source": SOURCE[m]} for f, m in MODALITY.items()])
     by_mod = {m: list(fm.feature[fm.modality == m]) for m in MODALITIES}
     width = max(len(f) for f in by_mod.values())
@@ -278,16 +298,19 @@ def graph_inputs(t, days, gap_days, name):
         n = len(part)
         nodes = np.zeros((n, len(MODALITIES), width), np.float32)
         fmask = np.zeros((n, len(MODALITIES), width), bool)
+        # each modality node holds that modality's features, zero-padded up to the widest modality (13 features)
         for i, m in enumerate(MODALITIES):
             vals = v[by_mod[m]].to_numpy(float)
             fmask[:, i, :vals.shape[1]] = np.isfinite(vals)
             nodes[:, i, :vals.shape[1]] = np.nan_to_num(vals)
         present = fmask.any(axis=2)
+        # add days - 1 empty days in front so hormone days near the start of a round still get a full window
         pad = days - 1
         nodes = np.concatenate([np.zeros((pad,) + nodes.shape[1:], np.float32), nodes])
         fmask = np.concatenate([np.zeros((pad,) + fmask.shape[1:], bool), fmask])
         present = np.concatenate([np.zeros((pad, len(MODALITIES)), bool), present])
         y = np.log1p(part[["lh", "estrogen"]].to_numpy(float))
+        # one example per day with LH or E3G. after the padding, rows j to j + days - 1 are the window ending on day j
         rows = np.flatnonzero(np.isfinite(y).any(axis=1))
         for j, s in zip(rows, split_by_time(part.day_in_study.to_numpy()[rows], gap_days)):
             X.append(nodes[j:j + days]); F.append(fmask[j:j + days]); P.append(present[j:j + days]); Y.append(y[j])
@@ -307,6 +330,7 @@ def graph_inputs(t, days, gap_days, name):
 
 
 def main():
+    """parse arguments, build and save the daily table, then write the graph inputs."""
     global ROUNDS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-dir", type=Path, required=True, help="the mcPHASES v1.0.0 folder")

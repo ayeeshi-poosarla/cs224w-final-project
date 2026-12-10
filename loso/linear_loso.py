@@ -25,6 +25,7 @@ ALPHAS = np.logspace(-2, 4, 13)                   # Ridge L2 penalties searched 
 
 
 def parse_args() -> argparse.Namespace:
+    """command-line options."""
     here = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--input-dir", type=Path,
@@ -80,6 +81,7 @@ def fit_predict(X_tr, y_tr, groups_tr, X_te, inner_folds, clip):
         search.fit(X_tr, y_tr)
         model, alpha = search.best_estimator_, search.best_params_["ridge__alpha"]
     else:
+        # too few participants for grouped cross-validation: use alpha = 1
         model, alpha = pipe.set_params(ridge__alpha=1.0).fit(X_tr, y_tr), 1.0
     z = model.predict(X_te)
     if clip:   # optional sensitivity analysis; disabled for the primary baseline
@@ -88,6 +90,7 @@ def fit_predict(X_tr, y_tr, groups_tr, X_te, inner_folds, clip):
 
 
 def run_loso(X, y, ids, inner_folds, min_train, clip) -> pd.DataFrame:
+    """hold out one participant at a time and score Ridge on their windows, for each hormone."""
     subjects = sorted(np.unique(ids), key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
     rows = []
     for pid in subjects:
@@ -113,6 +116,7 @@ def run_loso(X, y, ids, inner_folds, min_train, clip) -> pd.DataFrame:
 
 
 def summarize(metrics: pd.DataFrame) -> None:
+    """print the mean MAE and RMSE over participants."""
     print("\n=== Participant-averaged summary (LOSO, original units) ===")
     for hormone, unit in HORMONES:
         mae, rmse = metrics[f"linear_{hormone}_mae"], metrics[f"linear_{hormone}_rmse"]
@@ -121,6 +125,7 @@ def summarize(metrics: pd.DataFrame) -> None:
 
 
 def main() -> None:
+    """load the inputs, run LOSO and write linear_metrics.csv."""
     args = parse_args()
     X, y, index, feature_names = load_inputs(args.input_dir)
     ids = index["id"].to_numpy(dtype=str)
