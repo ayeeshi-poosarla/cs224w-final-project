@@ -9,7 +9,7 @@ baselines/cs230_baselines.py). Metrics:
   classification   accuracy (as in the notebooks) and balanced accuracy (mean recall over classes; robust to the
                    rare LH surge class), pooled over test windows; AUROC for LH surge (models and calendars only)
 95% CIs: 2,000 bootstrap resamples of participants. Writes results/comparison<TAG>_<split>.csv and results/comparison<TAG>.md, TAG from --tag (existing files are
-never overwritten: v1 = no tag, without the CS230 deep models; v2 = with them)
+never overwritten; the committed results use --tag _v2)
 (aggregate numbers only, safe to commit).
 """
 from pathlib import Path
