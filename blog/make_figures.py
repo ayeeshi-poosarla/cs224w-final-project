@@ -1,24 +1,17 @@
-"""Figures for the Medium post (aggregate numbers only; no participant's raw data is plotted).
+"""Graph-construction figure for the Medium post (an illustration; no participant data is used).
 
-    python blog/make_figures.py          (from the repository root; after evaluation/evaluate_all.py)
+    python blog/make_figures.py          (from the repository root)
 
 fig_graph_construction   one 7-day window as a graph: a node per (day, modality), the three edge types
-fig_<model>_results      a model vs the CS230 baselines on every task and split (95% CIs over participants)
 """
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-RES, OUT = ROOT / "results", ROOT / "blog" / "figures"
+OUT = ROOT / "blog" / "figures"
 OUT.mkdir(parents=True, exist_ok=True)
 INK, GRID, MUTED = "#222222", "#e6e6e6", "#8a8a8a"
-COL = {"calendar": "#8a8a8a", "person_calendar": "#c27c2c", "gcn": "#1f5fbf", "rgcn": "#2a9d8f", "gat": "#7b4fb5",
-       "gps": "#c0392b"}
-NAME = {"calendar": "Cycle-day calendar", "person_calendar": "Personalized calendar", "gcn": "GCN", "rgcn": "RGCN",
-        "gat": "GAT", "gps": "GraphGPS"}
 plt.rcParams.update({"font.family": "sans-serif", "font.size": 9, "axes.edgecolor": INK, "axes.linewidth": 0.6,
                      "xtick.color": INK, "ytick.color": INK})
 MODALITIES = ["heart rate", "skin temp.", "HRV", "breathing", "sleep", "activity", "glucose", "symptoms"]
@@ -72,48 +65,6 @@ def graph_construction():
     plt.close(fig)
 
 
-def model_results(model):
-    """One panel per task: the model vs the calendar baselines on each split (point = estimate, line = 95% CI)."""
-    tabs = {s: pd.read_csv(RES / f"comparison_{s}.csv") for s in ("loso", "days", "preprocessing")}
-    split_name = {"loso": "LOSO", "days": "First\n30 days", "preprocessing": "60/20/20\nby date"}
-    panels = [("lh", "pearson", "LH level: Pearson r"), ("e3g", "pearson", "E3G level: Pearson r"),
-              ("lh_surge", "balanced_accuracy", "LH surge: balanced accuracy"),
-              ("e3g_level", "balanced_accuracy", "E3G low/mid/high: balanced acc.")]
-    lo_hi = {"pearson": ("pearson_lo", "pearson_hi"), "balanced_accuracy": ("bal_lo", "bal_hi")}
-    who = ["calendar", "person_calendar", model]
-    fig, axes = plt.subplots(1, 4, figsize=(10, 3.0), sharex=True)
-    for ax, (task, metric, title) in zip(axes, panels):
-        for j, m in enumerate(who):
-            for i, s in enumerate(tabs):
-                r = tabs[s][(tabs[s].task == task) & (tabs[s].model == m)]
-                if r.empty or not np.isfinite(r[metric].iloc[0]):
-                    continue
-                x = i + (j - 1) * 0.22
-                lo, hi = r[lo_hi[metric][0]].iloc[0], r[lo_hi[metric][1]].iloc[0]
-                ax.plot([x, x], [lo, hi], color=COL[m], lw=1.6, solid_capstyle="round")
-                ax.scatter(x, r[metric].iloc[0], color=COL[m], s=28, zorder=3, edgecolor="white", lw=0.8,
-                           label=NAME[m] if (i == 0 or (m == "person_calendar" and i == 1)) else None)
-        chance = {"pearson": 0, "balanced_accuracy": 0.5 if task == "lh_surge" else 1 / 3}[metric]
-        ax.axhline(chance, color=MUTED, lw=0.8, ls=":")
-        ax.set_title(title, fontsize=8.5, loc="left")
-        ax.set_xticks(range(3)); ax.set_xticklabels(split_name.values(), fontsize=7)
-        ax.grid(axis="y", color=GRID, lw=0.6); ax.set_axisbelow(True)
-        for s in ("top", "right"):
-            ax.spines[s].set_visible(False)
-    h, l = [], []
-    for ax in axes:
-        for hh, ll in zip(*ax.get_legend_handles_labels()):
-            if ll not in l:
-                h.append(hh); l.append(ll)
-    fig.legend(h, l, loc="lower center", ncol=3, frameon=False, bbox_to_anchor=(0.5, -0.06), fontsize=8)
-    fig.tight_layout(rect=(0, 0.06, 1, 1))
-    for ext in ("png", "pdf"):
-        fig.savefig(OUT / f"fig_{model}_results.{ext}", dpi=250, bbox_inches="tight")
-    plt.close(fig)
-
-
 if __name__ == "__main__":
     graph_construction()
-    for m in ("gcn", "rgcn", "gat", "gps"):
-        model_results(m)
     print("figures in", OUT)

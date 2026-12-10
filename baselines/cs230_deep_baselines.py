@@ -3,7 +3,8 @@ exactly the CS224W splits, labels and test windows, as non-graph deep baselines 
 
     python baselines/cs230_deep_baselines.py [--settings loso days preprocessing] [--seeds 3]   (from the repo root)
 
-Input: data/cs230_windows_7d.npz, the CS230 project's 7-day windows of the same 3,472 examples in the same order
+Input: processing/output/baseline_inputs/cnn_gru_windows_7d.npz (baselines/build_baseline_inputs.py), the CS230
+project's 7-day model inputs for the same 3,472 examples in the same order
 (60 channels: 29 daily features and days since the last period start, each with an observed flag; Fitbit and glucose
 z-scored per participant on earlier days and forward-filled for up to 2 days, as in CS230). The architectures, losses
 and modality dropout are the CS230 code (baselines/sequence_models.py). Hyperparameters are fixed at the values
@@ -35,7 +36,7 @@ SETTINGS = {"cnn": {"channels": 32, "dropout": 0.3, "weight_decay": 0.0},
             "gru": {"hidden": 16, "dropout": 0.3, "weight_decay": 1e-4}}
 MAX_EPOCHS, VAL_DAYS = 200, 6
 
-z = np.load(B.DATA / "cs230_windows_7d.npz", allow_pickle=True)
+z = np.load(B.DATA / "baseline_inputs" / "cnn_gru_windows_7d.npz", allow_pickle=False)
 X = np.nan_to_num(z["x"].astype(np.float32))
 GROUPS = modality_groups([str(c) for c in z["channels"]])
 assert len(X) == len(B.index)

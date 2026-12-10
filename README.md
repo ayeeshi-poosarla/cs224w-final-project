@@ -24,15 +24,24 @@ is in this repository: processed inputs and per-window predictions are gitignore
 ## Reproducing
 
 ```bash
-# 1. preprocessing (numpy, pandas)
+pip install -r requirements.txt
+# 1. preprocessing: raw mcPHASES files -> processing/output/ (about 10 min the first time)
 python processing/preprocess_cs224w.py --data-dir /path/to/mcphases-1.0.0
-# 2. graph models: run the notebooks in loso/ and temporal/ on Colab; each writes results/<model>_<split>/
-# 3. baselines and scoring (from the repo root; copy the processed files into data/ first)
-python baselines/cs230_baselines.py
-python baselines/cs230_deep_baselines.py
-python evaluation/evaluate_all.py --tag _v2
+# 2. graph models: run the notebooks in loso/ and temporal/ on Colab (GPU). Each asks for graph_inputs.npz and
+#    examples_index.csv and writes results/<model>_<split>/; copy those folders into results/ here.
+# 3. baselines (from the repo root)
+python baselines/build_baseline_inputs.py      # cycle day and CNN / GRU inputs, about 1 s
+python baselines/cs230_baselines.py            # medians, calendars, Ridge / logistic, about 1 min
+python baselines/cs230_deep_baselines.py       # 1D CNN and GRU, 3 seeds; a few hours on CPU for LOSO
+# 4. scoring and figures
+python evaluation/evaluate_all.py --tag _v2    # about 7 min (participant bootstrap)
+python blog/make_intro_figures.py
+python blog/make_figures.py
 ```
 
-`baselines/` also reads two files from our CS230 project's run of the same preprocessing: `data/daily_table_cs230.csv`
-(adds days since the last period start) and `data/cs230_windows_7d.npz` (the CS230 model inputs).
-Parts of the preprocessing and the CNN / GRU baselines are shared with our CS230 project.
+With the versions in `requirements.txt`, steps 3 and 4 reproduce the committed `results/comparison_v2*` files and
+figures exactly. Every script fixes its random seeds.
+
+Shared with our CS230 project: the data cleaning and daily features in `processing/preprocess_cs224w.py`, and the
+CNN and GRU baselines (`baselines/sequence_models.py`, retrained here on the CS224W splits). The graph construction,
+graph models, splits, other baselines and evaluation were done for CS224W.

@@ -2,9 +2,10 @@
 
     python baselines/cs230_baselines.py          (from the repository root)
 
-Inputs (data/, not in git): graph_inputs.npz and examples_index.csv (preprocess_cs224w.py), daily_table_2022_only.csv,
-and daily_table_cs230.csv (the CS230 daily table of the same preprocessing run; it adds `days_since_period`, the cycle
-day counted from period starts detected in the flow diary, using only past days).
+Inputs (processing/output/, not in git): cs224w_2022_only/graph_inputs.npz, cs224w_2022_only/examples_index.csv and
+daily_table_2022_only.csv (processing/preprocess_cs224w.py), and baseline_inputs/cycle_day.csv
+(baselines/build_baseline_inputs.py: `days_since_period`, the cycle day counted from period starts detected in the
+flow diary, using only past days).
 
 Baselines (definitions as in CS230 baselines/run_baselines.py):
   overall_median    regression: training median; classification: most common training class
@@ -39,7 +40,8 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA, OUT = ROOT / "data", ROOT / "results"
+DATA, OUT = ROOT / "processing" / "output", ROOT / "results"
+GRAPH = DATA / "cs224w_2022_only"
 TASKS = ["lh", "e3g", "lh_surge", "e3g_level"]
 TASK_INFO = {"lh": ("regression", 0), "e3g": ("regression", 1), "lh_surge": ("binary", 0), "e3g_level": ("multiclass", 1)}
 LH_SURGE, SEED, N_VAL_SUBJECTS = 15.0, 42, 8
@@ -47,7 +49,7 @@ TRAIN_DAYS, MIN_TRAIN, MIN_TEST, MIN_TRAIN_LOSO = 30, 5, 5, 10
 CYCLE_DAY_CAP, M_EST = 38, 10
 E3G_LEVELS = ("low", "medium", "high")
 
-with np.load(DATA / "graph_inputs.npz", allow_pickle=False) as d:
+with np.load(GRAPH / "graph_inputs.npz", allow_pickle=False) as d:
     Y = d["y"].astype(np.float64)                       # log1p(LH), log1p(E3G); NaN = not measured
     _v, _f, _names = d["node_features"].astype(np.float64), d["feature_present"].astype(bool), d["feature_names"]
 _real = _names != ""                                    # [8 modalities, 13] real feature slots
@@ -56,13 +58,12 @@ XFLAT = np.concatenate([np.where(_f, _v, 0.0)[:, :, _real].reshape(_n, -1),
                         _f[:, :, _real].reshape(_n, -1).astype(np.float64)], axis=1)
 del _v, _f
 ALPHAS, CS = np.logspace(-2, 4, 7), np.logspace(-4, 1, 6)
-index = pd.read_csv(DATA / "examples_index.csv", dtype={"id": str})
+index = pd.read_csv(GRAPH / "examples_index.csv", dtype={"id": str})
 ids = index["id"].to_numpy(dtype=str)
 
-# cycle day of each window's target day, from the CS230 daily table (same preprocessing run)
-cs230 = pd.read_csv(DATA / "daily_table_cs230.csv", usecols=["id", "study_interval", "day_in_study", "days_since_period"],
-                    dtype={"id": str})
-CDAY = index.merge(cs230, on=["id", "study_interval", "day_in_study"], how="left", validate="one_to_one")
+# cycle day of each window's target day (baselines/build_baseline_inputs.py)
+cycle_day = pd.read_csv(DATA / "baseline_inputs" / "cycle_day.csv", dtype={"id": str})
+CDAY = index.merge(cycle_day, on=["id", "study_interval", "day_in_study"], how="left", validate="one_to_one")
 CDAY = np.minimum(CDAY.days_since_period.to_numpy(float), CYCLE_DAY_CAP)
 
 # day 1 = first day of the participant's interval (as in the temporal notebooks)
